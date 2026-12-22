@@ -13,6 +13,7 @@ from vllm_ascend.patch.worker.patch_bind_kv_cache import (
     bind_kv_cache,
     bind_kv_cache_to_layers,
 )
+from vllm_ascend.sfa_provider import get_sfa_provider
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2.attn_utils import (
     allocate_kv_cache_main,
@@ -27,11 +28,14 @@ def _get_ascend_sfa_indexer_backend(self):
         # Post-load platform discovery also queries it, outside that config
         # context. Keep the choice on this cache rather than consulting a
         # temporary global context again.
-        backend = (
-            AscendHiSparseIndexerBackend
-            if get_current_vllm_config().attention_config.hisparse_config is not None
-            else AscendSFAIndexerBackend
-        )
+        config = get_current_vllm_config()
+        provider = get_sfa_provider(config)
+        if provider is not None:
+            backend = provider.indexer()
+        elif config.attention_config.hisparse_config is not None:
+            backend = AscendHiSparseIndexerBackend
+        else:
+            backend = AscendSFAIndexerBackend
         self._ascend_indexer_backend = backend
     return backend
 

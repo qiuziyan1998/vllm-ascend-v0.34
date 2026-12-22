@@ -119,6 +119,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.sfa_provider import get_sfa_provider
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -527,6 +528,9 @@ class NPUWorker(GPUWorker):
             state.close()
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
+        if storage := getattr(self, "_sfa_storage", None):
+            storage.close()
+            self._sfa_storage = None
         if ensure_ec_transfer_shutdown is not None:
             ensure_ec_transfer_shutdown()
 
@@ -667,6 +671,11 @@ class NPUWorker(GPUWorker):
         if get_current_hardware_profile().supports(HardwareCapability.LOCAL_KV_COMM_RESOURCE):
             setup_ascend_local_comm_res(visible_device_index, self.vllm_config.kv_transfer_config)
 
+        provider = get_sfa_provider(self.vllm_config)
+        if provider is not None:
+            # Storage and transport may reserve device memory as well.
+            self._sfa_storage = provider.bootstrap(self)
+
         # take current memory snapshot
         self.init_snapshot = MemorySnapshot(device=device)
         self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
@@ -752,7 +761,9 @@ class NPUWorker(GPUWorker):
                 return MMEncoderModelRunner(self.vllm_config, self.device)
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-        model_runner = NPUModelRunner(self.vllm_config, self.device)
+        provider = get_sfa_provider(self.vllm_config)
+        runner_cls = NPUModelRunner if provider is None else provider.runner()
+        model_runner = runner_cls(self.vllm_config, self.device)
         compilation = get_ascend_config().ascend_compilation_config
         if compilation.enable_static_kernel and not compilation.enable_npugraph_ex:
             initialize_static_kernel_runtime(self.vllm_config, capture=True)
@@ -917,6 +928,10 @@ class NPUWorker(GPUWorker):
         derives a num_blocks (and block pool) small enough for the per-layer
         buffers to fit.
         """
+        if get_sfa_provider(self.vllm_config) is not None:
+            # The provider sizes and allocates one physical pool for all groups.
+            # Scaling by logical layer bytes would charge its aliases twice.
+            return available_memory
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
@@ -1236,6 +1251,9 @@ class NPUWorker(GPUWorker):
                     with eplb.suppress() if eplb is not None else nullcontext():
                         warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
                 except torch.OutOfMemoryError:
+                    # V2 disables KV transfer for its synthetic requests. An OOM
+                    # can skip the restore at the end of the warmup driver.
+                    self.model_runner.kv_connector.set_disabled(False)
                     # A warmup is an optimization, never a reason to fail engine
                     # startup: fall back to compiling those kernels on first use.
                     logger.warning(

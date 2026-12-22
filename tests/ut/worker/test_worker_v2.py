@@ -635,6 +635,7 @@ class TestNPUWorkerV2(TestBase):
             worker.compile_or_warm_up_model()  # must not raise
 
             mock_warmup_kernels.assert_called_once()
+            worker.model_runner.kv_connector.set_disabled.assert_called_once_with(False)
             assert worker.model_runner.max_num_tokens == 8192
             assert mock_empty_cache.called
 
@@ -917,3 +918,14 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
         ):
             expected = 8230 if use_sparse or use_compress else 12345
             assert worker._scale_kv_cache_memory_for_multi_group(12345) == expected
+
+
+def test_external_sfa_provider_sizes_its_own_shared_pool():
+    from vllm_ascend.worker.worker import NPUWorker
+
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.vllm_config = SimpleNamespace()
+    worker.get_kv_cache_spec = MagicMock()
+    with patch("vllm_ascend.worker.worker.get_sfa_provider", return_value=object()):
+        assert worker._scale_kv_cache_memory_for_multi_group(12345) == 12345
+    worker.get_kv_cache_spec.assert_not_called()

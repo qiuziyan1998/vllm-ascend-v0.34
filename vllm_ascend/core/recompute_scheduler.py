@@ -125,6 +125,15 @@ class RecomputeScheduler(Scheduler):
         """Hook for DyntraLB to filter waiting-request admission."""
         return True
 
+    def _limit_replay_tokens(self, request: Request, num_tokens: int) -> int:
+        """Allow a bounded cache layout to limit the real replay rows."""
+        return num_tokens
+
+    def _preemption_victim_index(self, request: Request, first_unscheduled: int) -> int | None:
+        if self.policy == SchedulingPolicy.PRIORITY:
+            return max(range(len(self.running)), key=lambda i: (self.running[i].priority, self.running[i].arrival_time))
+        return len(self.running) - 1
+
     def _preempt_or_recompute(
         self,
         request: Request,
@@ -314,6 +323,7 @@ class RecomputeScheduler(Scheduler):
             num_new_tokens = (
                 request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
             )
+            num_new_tokens = self._limit_replay_tokens(request, num_new_tokens)
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget, input_budget - draft_slots)
@@ -391,26 +401,18 @@ class RecomputeScheduler(Scheduler):
                     if self.connector is not None and self.connector.has_pending_block_frees():
                         break
 
-                    # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                    else:
-                        preempted_req = self.running[-1]
+                    victim_index = self._preemption_victim_index(request, req_index)
+                    if victim_index is None:
+                        break
+                    preempted_req = self.running[victim_index]
 
                     # A deferred free will not help with immediate allocation.
                     # Check before removing the victim or invoking offload/recompute.
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
 
+                    del self.running[victim_index]
                     if self.policy == SchedulingPolicy.PRIORITY:
-                        # Record the index of the preemption victim to
-                        # maintain accurate loop state.
-                        victim_index = self.running.index(preempted_req)
-                        del self.running[victim_index]
                         # Decrement the loop cursor if the removed request
                         # preceded the current iteration, preventing the
                         # silent omission of the subsequent request.
@@ -435,8 +437,6 @@ class RecomputeScheduler(Scheduler):
                                 encoder_compute_budget += num_embeds_to_restore
                                 if iteration_details is not None:
                                     num_scheduled_encoder_inputs -= len(preempted_encoder_inputs)
-                    else:
-                        preempted_req = self.running.pop()
                     logger.debug(
                         "[PD-RECOMPUTE] Try to preempt or recompute: preempted_req_id=%s, step=%d",
                         preempted_req.request_id,
@@ -638,7 +638,8 @@ class RecomputeScheduler(Scheduler):
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
-                    num_new_tokens = request.num_tokens - num_computed_tokens
+                    remaining = request.num_tokens - num_computed_tokens
+                    num_new_tokens = self._limit_replay_tokens(request, remaining)
 
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
@@ -648,7 +649,7 @@ class RecomputeScheduler(Scheduler):
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                         and self.num_sampled_tokens_per_step > 0
-                        and num_new_tokens == 1
+                        and remaining == 1
                         and not prefill_scheduled
                     ):
                         padded_num_tokens = 1 + self.num_spec_tokens

@@ -2442,6 +2442,14 @@ def test_sfa_dcp_decode_merges_without_gathering_weights(pcp_enabled, packed_cac
     assert events == cache_and_query + ["indexer", "wait", "attention", "merge"] + projection
 
 
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("producer", [False, True])
+def test_sfa_dcp_gather_before_kv_only_on_opted_in_consumer(early, producer):
+    events, _ = _run_sfa_forward(pcp_enabled=False, has_indexer=producer, gather_before_kv=early)
+    prefix = ["query_gather", "cache_write"] if early and not producer else ["cache_write", "query_gather"]
+    assert events == prefix + (["indexer"] if producer else []) + ["wait", "attention", "merge"]
+
+
 @pytest.mark.parametrize("packed_cache", [False, True])
 def test_sfa_dcp_only_prefill_overlaps_history_gather_with_indexer(packed_cache):
     events, _ = _run_sfa_forward(pcp_enabled=False, prefill=True, packed_cache=packed_cache)
@@ -2533,6 +2541,7 @@ def _run_sfa_forward(
     attn_state=None,
     dcp_context=None,
     has_indexer=True,
+    gather_before_kv=False,
     num_actual_tokens=2,
 ):
     """Return the device events and projection mode observed across two identical forwards."""
@@ -2552,6 +2561,7 @@ def _run_sfa_forward(
     impl.preprocess_type = PreprocessType.NATIVE
     impl.g_proj = impl.layerwise_kv_cache_hook = None
     impl.has_indexer = has_indexer
+    impl.gather_before_kv_on_reuse = gather_before_kv
     impl.skip_topk = not has_indexer
     impl.use_index_cache = False
     impl.layer_name = "layer"

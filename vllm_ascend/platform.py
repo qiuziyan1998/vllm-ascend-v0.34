@@ -48,6 +48,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.sfa_provider import get_sfa_provider
 
 # isort: off
 from vllm_ascend.utils import (
@@ -256,6 +257,9 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        provider = get_sfa_provider(vllm_config)
+        if provider is not None:
+            return provider.cache_builder
         return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
     @property
@@ -851,6 +855,10 @@ class NPUPlatform(Platform):
         # 5.Initialize Ascend config and validate Ascend-specific options
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
+        provider = get_sfa_provider(vllm_config)
+        if provider is not None:
+            # Transfer options do not contribute to Core's compilation hash.
+            vllm_config.additional_config["sfa_provider_signature"] = provider.signature(vllm_config)
         ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
@@ -868,6 +876,8 @@ class NPUPlatform(Platform):
 
         # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
+        if provider is not None:
+            provider.configure(vllm_config, ascend_config)
 
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
         _validate_initial_dcp_kv_interleave(vllm_config)

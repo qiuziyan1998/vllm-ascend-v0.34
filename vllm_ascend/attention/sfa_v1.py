@@ -82,6 +82,7 @@ from vllm_ascend.quantization.methods import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
+from vllm_ascend.sfa_provider import get_sfa_provider
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
@@ -415,7 +416,11 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        if get_current_vllm_config().attention_config.hisparse_config is not None:
+        config = get_current_vllm_config()
+        provider = get_sfa_provider(config)
+        if provider is not None:
+            return provider.builder(config)
+        if config.attention_config.hisparse_config is not None:
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadataBuilder
 
             return AscendHiSparseMetadataBuilder
@@ -481,7 +486,11 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendSFAImpl"]:
-        if get_current_vllm_config().attention_config.hisparse_config is not None:
+        config = get_current_vllm_config()
+        provider = get_sfa_provider(config)
+        if provider is not None:
+            return provider.implementation(config)
+        if config.attention_config.hisparse_config is not None:
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl
@@ -844,6 +853,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
     supports_dense_mha_prefill: bool = False
+    gather_before_kv_on_reuse: ClassVar[bool] = False
 
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
     # through ``replace_parameter``, which is ``setattr``-based and therefore
@@ -2411,10 +2421,15 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # Wait before the first main or indexer cache access.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
-            kv_outputs: Callable[[], tuple] | tuple
+            kv_outputs: Callable[[], tuple] | tuple | None
             kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
-            # Preserve immediate non-PCP writes, including offload subclass commits.
-            kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
+            if self.pcp_enabled:
+                kv_outputs = self.exec_kv(*kv_args, defer_wait=True)
+            elif self.gather_before_kv_on_reuse and not self.runtime_has_indexer:
+                # The query and its gather do not read the incoming KV pages.
+                kv_outputs = None
+            else:
+                kv_outputs = self.exec_kv(*kv_args)
             # Prioritize cache inputs before weights consumed after attention.
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
@@ -2423,11 +2438,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
             if callable(kv_outputs):
                 kv_outputs = kv_outputs()
-            k_pe, k_nope = kv_outputs[:2]
-            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
             if self.qk_rope_head_dim:
                 q_pe = self.rope_single(q_pe, cos, sin)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
+            if kv_outputs is None:
+                kv_outputs = self.exec_kv(*kv_args)
+            k_pe, k_nope = kv_outputs[:2]
+            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
 
             if self.uses_packed_sfa_main_cache:
                 self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)

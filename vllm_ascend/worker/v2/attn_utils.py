@@ -113,6 +113,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
+from vllm_ascend.sfa_provider import get_sfa_provider
 from vllm_ascend.utils import (
     calc_split_factor,
     enable_sfa,
@@ -1561,9 +1562,12 @@ def allocate_kv_cache_main(
     still consumes separate K/V (and backend-specific state) tensors, so keep
     the Ascend allocation/reshape contract behind the new entry point.
     """
+    vllm_config = get_current_vllm_config()
+    provider = get_sfa_provider(vllm_config)
+    if provider is not None:
+        return provider.allocate(kv_cache_config, device, kernel_block_sizes, allocate)
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
-    vllm_config = get_current_vllm_config()
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
