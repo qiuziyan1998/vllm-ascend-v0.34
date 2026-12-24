@@ -85,77 +85,104 @@ class GlobalTE:
         self._unregistered_ptrs: set[int] = set()
         self.transfer_engine_lock = threading.Lock()
         self.register_buffer_lock = threading.Lock()
+        self._borrowers = 0
+        self._persistent = False
 
     def get_transfer_engine(self, hostname: str, device_name: str | None):
+        # Traditional callers retain their engine for the process lifetime.
+        with self.transfer_engine_lock:
+            engine = self._get_transfer_engine_locked(hostname, device_name)
+            self._persistent = True
+            return engine
+
+    def acquire_transfer_engine(self, hostname: str, device_name: str | None):
+        """Borrow the same engine until a matching release after I/O drains."""
+        with self.transfer_engine_lock:
+            engine = self._get_transfer_engine_locked(hostname, device_name)
+            self._borrowers += 1
+            return engine
+
+    def release_transfer_engine(self, engine: Any) -> None:
+        with self.transfer_engine_lock, self.register_buffer_lock:
+            if engine is not self.transfer_engine or not self._borrowers:
+                raise RuntimeError("Unmatched Mooncake engine release")
+            self._borrowers -= 1
+            if not (self._borrowers or self._persistent or self.registered_buffers or self._pending_rollback):
+                self._reset_engine()
+
+    def _get_transfer_engine_locked(self, hostname: str, device_name: str | None):
         if self.transfer_engine is None:
-            with self.transfer_engine_lock:
-                # Double-Checked Locking
-                if self.transfer_engine is None:
-                    if self._initialization_attempted:
-                        raise RuntimeError(
-                            "TransferEngine initialization previously failed. "
-                            "Restart the process before retrying to avoid leaking native resources."
-                        )
-                    try:
-                        from mooncake.engine import TransferEngine  # type: ignore
-                    except ImportError as e:
-                        raise ImportError(
-                            "Please install mooncake by following the instructions at "
-                            "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "  # noqa: E501
-                            "to run vLLM with MooncakeConnector."
-                        ) from e
-                    # Mooncake 0.3.11.post1 leaks transport resources on failed
-                    # initialization (kvcache-ai/Mooncake#2332). Mark the attempt
-                    # before native construction, including exceptions. Revisit
-                    # retries once the minimum supported version includes that
-                    # fix and repeated-failure resource cleanup is verified.
-                    self._initialization_attempted = True
-                    engine = TransferEngine()
-                    initialization_args = (hostname, device_name)
-                    device_name = device_name if device_name is not None else ""
-                    ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
-                    if ret_value != 0:
-                        raise RuntimeError(
-                            f"TransferEngine initialization failed with ret_value: {ret_value}. "
-                            "Restart the process before retrying."
-                        )
-                    self.supports_write_arrays = (
-                        _resolve_batch_arrays_fn(engine, "batch_transfer_sync_write_arrays") is not None
-                    )
-                    self.supports_read_arrays = (
-                        _resolve_batch_arrays_fn(engine, "batch_transfer_sync_read_arrays") is not None
-                    )
-                    missing_array_apis = [
-                        name
-                        for name, supported in (
-                            ("batch_transfer_sync_write_arrays", self.supports_write_arrays),
-                            ("batch_transfer_sync_read_arrays", self.supports_read_arrays),
-                        )
-                        if not supported
-                    ]
-                    if missing_array_apis:
-                        logger.info(
-                            "Mooncake Transfer Engine does not expose callable %s; falling back to "
-                            "the list API. Install mooncake-transfer-engine v0.3.14 or newer "
-                            "to use the array API.",
-                            ", ".join(missing_array_apis),
-                        )
-                    self.initialization_args = initialization_args
-                    self.transfer_engine = engine
+            if self._initialization_attempted:
+                raise RuntimeError(
+                    "TransferEngine initialization previously failed. "
+                    "Restart the process before retrying to avoid leaking native resources."
+                )
+            try:
+                from mooncake.engine import TransferEngine  # type: ignore
+            except ImportError as e:
+                raise ImportError(
+                    "Please install mooncake by following the instructions at "
+                    "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "  # noqa: E501
+                    "to run vLLM with MooncakeConnector."
+                ) from e
+            # Mooncake 0.3.11.post1 leaks transport resources on failed
+            # initialization (kvcache-ai/Mooncake#2332). Mark the attempt
+            # before native construction, including exceptions. Revisit
+            # retries once the minimum supported version includes that
+            # fix and repeated-failure resource cleanup is verified.
+            self._initialization_attempted = True
+            engine = TransferEngine()
+            initialization_args = (hostname, device_name)
+            device_name = device_name if device_name is not None else ""
+            ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
+            if ret_value != 0:
+                raise RuntimeError(
+                    f"TransferEngine initialization failed with ret_value: {ret_value}. "
+                    "Restart the process before retrying."
+                )
+            self.supports_write_arrays = (
+                _resolve_batch_arrays_fn(engine, "batch_transfer_sync_write_arrays") is not None
+            )
+            self.supports_read_arrays = (
+                _resolve_batch_arrays_fn(engine, "batch_transfer_sync_read_arrays") is not None
+            )
+            missing_array_apis = [
+                name
+                for name, supported in (
+                    ("batch_transfer_sync_write_arrays", self.supports_write_arrays),
+                    ("batch_transfer_sync_read_arrays", self.supports_read_arrays),
+                )
+                if not supported
+            ]
+            if missing_array_apis:
+                logger.info(
+                    "Mooncake Transfer Engine does not expose callable %s; falling back to "
+                    "the list API. Install mooncake-transfer-engine v0.3.14 or newer "
+                    "to use the array API.",
+                    ", ".join(missing_array_apis),
+                )
+            self.initialization_args = initialization_args
+            self.transfer_engine = engine
         return self.transfer_engine
+
+    def _reset_engine(self) -> None:
+        self.transfer_engine = None
+        self.supports_write_arrays = False
+        self.supports_read_arrays = False
+        self._initialization_attempted = False
+        self._persistent = False
 
     def release_engine_and_registrations(self) -> list[tuple[int, int]]:
         """After clients stop I/O and release engine references, reset state and return regions to re-register."""
         with self.transfer_engine_lock, self.register_buffer_lock:
             if self.transfer_engine is None or not self.registered_buffers:
                 raise RuntimeError("Expected registered Mooncake transfer engine before release")
-            self.transfer_engine = None
+            if self._borrowers:
+                raise RuntimeError("Mooncake engine still has active borrowers")
+            self._reset_engine()
             regions = self.registered_buffers
             self.registered_buffers = []
             self._unregistered_ptrs.clear()
-            self.supports_write_arrays = False
-            self.supports_read_arrays = False
-            self._initialization_attempted = False
             return regions
 
     def register_buffer(self, ptrs: list[int], sizes: list[int]):

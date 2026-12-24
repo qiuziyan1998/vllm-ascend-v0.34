@@ -34,6 +34,30 @@ class TestGlobalTE(unittest.TestCase):
         self.mte = module
         self.global_te_cls = module.GlobalTE
 
+    def test_last_borrower_releases_engine_and_can_restart(self):
+        owner = self.global_te_cls()
+        with patch("mooncake.engine.TransferEngine") as factory:
+            factory.return_value.initialize.return_value = 0
+            engine = owner.acquire_transfer_engine("localhost", None)
+            self.assertIs(owner.acquire_transfer_engine("localhost", None), engine)
+            owner.release_transfer_engine(engine)
+            self.assertIs(owner.transfer_engine, engine)
+            owner.release_transfer_engine(engine)
+            self.assertIsNone(owner.transfer_engine)
+            with self.assertRaises(RuntimeError):
+                owner.release_transfer_engine(engine)
+            owner.get_transfer_engine("localhost", None)
+            self.assertEqual(factory.call_count, 2)
+
+    def test_ordinary_consumer_keeps_borrowed_engine(self):
+        owner = self.global_te_cls()
+        with patch("mooncake.engine.TransferEngine") as factory:
+            factory.return_value.initialize.return_value = 0
+            engine = owner.acquire_transfer_engine("localhost", None)
+            self.assertIs(owner.get_transfer_engine("localhost", None), engine)
+            owner.release_transfer_engine(engine)
+            self.assertIs(owner.transfer_engine, engine)
+
     def test_concurrent_getters_only_receive_initialized_engine(self):
         started = threading.Event()
         release = threading.Event()
