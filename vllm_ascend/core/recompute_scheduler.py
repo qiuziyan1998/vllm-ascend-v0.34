@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -129,10 +130,23 @@ class RecomputeScheduler(Scheduler):
         """Allow a bounded cache layout to limit the real replay rows."""
         return num_tokens
 
-    def _preemption_victim_index(self, request: Request, first_unscheduled: int) -> int | None:
-        if self.policy == SchedulingPolicy.PRIORITY:
-            return max(range(len(self.running)), key=lambda i: (self.running[i].priority, self.running[i].arrival_time))
-        return len(self.running) - 1
+    def _preemption_victim_index(
+        self, request: Request, first_unscheduled: int, *, helps: Callable[[str], bool] | None = None
+    ) -> int | None:
+        """An external allocator may filter candidates by request ID. The engine owns ordering and fences."""
+        priority = self.policy == SchedulingPolicy.PRIORITY
+        if not priority and helps is None:
+            return len(self.running) - 1
+        order = range(len(self.running)) if priority else range(len(self.running) - 1, first_unscheduled - 1, -1)
+        candidates = (
+            i
+            for i in order
+            if helps is None
+            or (self._request_blocks_can_be_freed(self.running[i]) and helps(self.running[i].request_id))
+        )
+        if priority:
+            return max(candidates, key=lambda i: (self.running[i].priority, self.running[i].arrival_time), default=None)
+        return next(candidates, None)
 
     def _preempt_or_recompute(
         self,

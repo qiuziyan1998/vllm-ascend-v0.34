@@ -8,7 +8,13 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
+# Interface compatibility is separate from the provider's compilation signature.
+SFA_PROVIDER_VERSION = 1
+
+
 class SFAProvider(Protocol):
+    api_version: int
+    accounts_for_physical_pool: bool
     cache_builder: str
 
     def signature(self, config: "VllmConfig") -> str: ...
@@ -39,5 +45,11 @@ def get_sfa_provider(config: "VllmConfig") -> SFAProvider | None:
     if get_provider is None:
         return None
     provider = get_provider()
+    version = getattr(provider, "api_version", None)
+    if version is not None:
+        if type(version) is not int or version != SFA_PROVIDER_VERSION:
+            raise ValueError(f"Unsupported SFA provider interface version: {version}")
+        if type(getattr(provider, "accounts_for_physical_pool", None)) is not bool:
+            raise ValueError("A versioned SFA provider must declare its pool accounting")
     transfer._ascend_sfa_provider = (key, provider)
     return provider

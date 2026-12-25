@@ -928,9 +928,9 @@ class NPUWorker(GPUWorker):
         derives a num_blocks (and block pool) small enough for the per-layer
         buffers to fit.
         """
-        if get_sfa_provider(self.vllm_config) is not None:
-            # The provider sizes and allocates one physical pool for all groups.
-            # Scaling by logical layer bytes would charge its aliases twice.
+        provider = get_sfa_provider(self.vllm_config)
+        # Legacy providers already account for aliased pages in their own builder.
+        if provider is not None and getattr(provider, "accounts_for_physical_pool", True):
             return available_memory
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
